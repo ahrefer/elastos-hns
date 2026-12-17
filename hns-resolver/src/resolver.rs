@@ -148,7 +148,9 @@ impl<B: Backend> Resolver<B> {
             }
         }
 
-        let pin_status = self.check_pin(&name, &rec)?;
+        let signed = signature == SigStatus::Valid;
+        let pin_status = self.check_pin(&name, &rec, signed)?;
+        let previously_signed = self.pins.pins.get(&name).is_some_and(|p| p.signed == Some(true));
 
         // All checks passed: commit the pin.
         let first_seen = self.pins.pins.get(&name).map(|p| p.first_seen).unwrap_or(now);
@@ -156,6 +158,7 @@ impl<B: Backend> Resolver<B> {
             name.clone(),
             Pin {
                 did: rec.did.clone(),
+                signed: Some(signed),
                 seq: rec.seq,
                 cap: rec.cap.clone(),
                 first_seen,
@@ -163,8 +166,8 @@ impl<B: Backend> Resolver<B> {
             },
         );
 
-        let assurance = match (signature, pin_status) {
-            (SigStatus::Valid, PinStatus::New) => Assurance::SignedNew,
+        let assurance = match (signature, previously_signed) {
+            (SigStatus::Valid, false) => Assurance::SignedNew,
             (SigStatus::Valid, _) => Assurance::SignedPinned,
             _ => Assurance::Unsigned,
         };
@@ -213,7 +216,7 @@ impl<B: Backend> Resolver<B> {
         Err(ResolveError::NotFound(name.to_string()))
     }
 
-    fn check_pin(&self, name: &str, rec: &Record) -> Result<PinStatus, ResolveError> {
+    fn check_pin(&self, name: &str, rec: &Record, signed: bool) -> Result<PinStatus, ResolveError> {
         let Some(pin) = self.pins.pins.get(name) else {
             return Ok(PinStatus::New);
         };
@@ -223,6 +226,13 @@ impl<B: Backend> Resolver<B> {
                 pinned: pin.did.clone(),
                 found: rec.did.clone(),
             });
+        }
+        if pin.was_signed() && !signed {
+            return Err(ResolveError::Downgrade);
+        }
+        // A discovery hint cannot establish a trusted sequence or capsule.
+        if signed && pin.signed == Some(false) {
+            return Ok(PinStatus::Updated);
         }
         match (pin.seq, rec.seq) {
             (Some(_), None) => Err(ResolveError::Downgrade),
@@ -425,5 +435,34 @@ mod tests {
     fn malformed_record_is_an_error_not_a_skip() {
         let mut r = resolver(&[("_elastos.bob", vec!["elastos-id1 seq=1".into()])], Policy::default());
         assert!(matches!(r.resolve("bob", NOW), Err(ResolveError::Record(_))));
+    }
+
+    #[test]
+    fn unsigned_sequence_cannot_change_signed_state() {
+        let mut r = resolver(&[], Policy::default());
+        let signed = record::format_signed("bob", &sk(1), 1, None, None);
+        set(&mut r, "bob", vec![signed]);
+        let did = r.resolve("bob", NOW).unwrap().did;
+        for legacy in [false, true] {
+            if legacy {
+                r.pins.pins.get_mut("bob").unwrap().signed = None;
+            }
+            let before = r.pins.pins.clone();
+            for seq in [1, 2] {
+                set(&mut r, "bob", vec![format!("elastos-id1 did={did} seq={seq}")]);
+                assert!(matches!(r.resolve("bob", NOW + 1), Err(ResolveError::Downgrade)));
+                assert_eq!(r.pins.pins, before);
+            }
+        }
+    }
+
+    #[test]
+    fn first_verified_binding_is_new_even_after_unsigned_hint() {
+        let mut r = resolver(&[], Policy::default());
+        let did = didkey::encode(&sk(1).verifying_key());
+        set(&mut r, "bob", vec![format!("elastos-id1 did={did} seq=9")]);
+        r.resolve("bob", NOW).unwrap();
+        set(&mut r, "bob", vec![record::format_signed("bob", &sk(1), 1, None, None)]);
+        assert_eq!(r.resolve("bob", NOW).unwrap().assurance, Assurance::SignedNew);
     }
 }

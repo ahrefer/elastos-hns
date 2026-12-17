@@ -2,6 +2,7 @@
 name = "hns-resolver"
 version = "0.1.0"
 edition = "2021"
+rust-version = "1.89"
 description = "Prototype resolver: Handshake (HNS) names to DIDs with signed records and TOFU pins"
 license = "Apache-2.0"
 

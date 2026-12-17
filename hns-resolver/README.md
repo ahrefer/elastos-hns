@@ -4,7 +4,7 @@ Resolves Handshake (HNS) names to DIDs using signed DNS TXT records, with trust-
 pins. Standalone: it does not depend on ElastOS runtime code. See [SPEC.md](SPEC.md).
 
 ```bash
-cargo test                                   # 33 offline tests
+cargo test                                   # offline tests (Rust 1.89+)
 cargo build --release
 
 # identity for a name holder (buyer)
