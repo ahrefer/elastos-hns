@@ -31,6 +31,9 @@ pub fn message_id(buf: &[u8]) -> Option<u16> {
 }
 
 pub fn build_query_id(name: &str, id: u16) -> Result<Vec<u8>, DnsError> {
+    if name.len() > 253 {
+        return Err(DnsError::BadName);
+    }
     // RD set, one question.
     let [hi, lo] = id.to_be_bytes();
     let mut q = vec![hi, lo, 0x01, 0x00, 0, 1, 0, 0, 0, 0, 0, 0];
@@ -52,28 +55,40 @@ fn be16(buf: &[u8], pos: usize) -> Result<u16, DnsError> {
     Ok(u16::from_be_bytes([b[0], b[1]]))
 }
 
-fn skip_name(buf: &[u8], mut pos: usize) -> Result<usize, DnsError> {
+// Compare label-by-label so a dot inside a label cannot change the name.
+fn match_name(buf: &[u8], mut pos: usize, mut expected: &[u8]) -> Result<usize, DnsError> {
+    let mut resume = None;
+    let mut jumps = 0;
     loop {
         let len = *buf.get(pos).ok_or(DnsError::Truncated)? as usize;
-        if len == 0 {
-            return Ok(pos + 1);
-        }
-        if len & 0xC0 == 0xC0 {
-            if pos + 1 >= buf.len() {
-                return Err(DnsError::Truncated);
+        if len & 0xc0 == 0xc0 {
+            let target = usize::from(be16(buf, pos)? & 0x3fff);
+            jumps += 1;
+            if target < 12 || target >= pos || jumps > 16 {
+                return Err(DnsError::Malformed);
             }
-            return Ok(pos + 2);
+            resume.get_or_insert(pos + 2);
+            pos = target;
+            continue;
         }
-        if len & 0xC0 != 0 {
+        if len > 63 || expected.first() != Some(&(len as u8)) {
             return Err(DnsError::Malformed);
         }
-        pos += 1 + len;
+        if len == 0 {
+            return Ok(resume.unwrap_or(pos + 1));
+        }
+        let end = pos + len + 1;
+        let label = buf.get(pos..end).ok_or(DnsError::Truncated)?;
+        if !expected.get(..=len).is_some_and(|e| label.eq_ignore_ascii_case(e)) {
+            return Err(DnsError::Malformed);
+        }
+        expected = &expected[len + 1..];
+        pos = end;
     }
 }
 
-/// Parse a DNS response and return the text of every TXT record in the answer
-/// section (character strings of one record are concatenated).
-pub fn parse_txt_response(buf: &[u8]) -> Result<Vec<String>, DnsError> {
+/// Only direct IN/TXT answers are supported. Do not follow aliases implicitly.
+pub fn parse_txt_response(buf: &[u8], query: &[u8]) -> Result<Vec<String>, DnsError> {
     if buf.len() < 12 {
         return Err(DnsError::Truncated);
     }
@@ -84,26 +99,30 @@ pub fn parse_txt_response(buf: &[u8]) -> Result<Vec<String>, DnsError> {
     if flags & 0x0200 != 0 {
         return Err(DnsError::TcBitSet);
     }
+    if flags & 0x7800 != 0 || message_id(buf) != message_id(query) || be16(buf, 4)? != 1 {
+        return Err(DnsError::Malformed);
+    }
+    let expected = query.get(12..).ok_or(DnsError::Malformed)?;
+    let mut pos = match_name(buf, 12, expected)?;
+    if be16(buf, pos)? != TYPE_TXT || be16(buf, pos + 2)? != 1 {
+        return Err(DnsError::Malformed);
+    }
+    pos += 4;
     match (flags & 0x000F) as u8 {
         0 => {}
         3 => return Err(DnsError::NxDomain),
         other => return Err(DnsError::Rcode(other)),
     }
-    let qd = be16(buf, 4)? as usize;
     let an = be16(buf, 6)? as usize;
-    if qd > 4 || an > 64 {
+    if an > 64 {
         return Err(DnsError::Malformed);
-    }
-    let mut pos = 12;
-    for _ in 0..qd {
-        pos = skip_name(buf, pos)? + 4;
-        if pos > buf.len() {
-            return Err(DnsError::Truncated);
-        }
     }
     let mut out = Vec::new();
     for _ in 0..an {
-        pos = skip_name(buf, pos)?;
+        pos = match_name(buf, pos, expected)?;
+        if be16(buf, pos + 2)? != 1 || be16(buf, pos)? == 5 {
+            return Err(DnsError::Malformed);
+        }
         let ty = be16(buf, pos)?;
         let rdlen = be16(buf, pos + 8)? as usize;
         pos += 10;
@@ -135,6 +154,23 @@ pub fn parse_txt_response(buf: &[u8]) -> Result<Vec<String>, DnsError> {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+
+    fn parse(buf: &[u8]) -> Result<Vec<String>, DnsError> {
+        parse_txt_response(buf, &build_query("x.test").unwrap())
+    }
+
+    #[test]
+    fn validates_question_and_owner() {
+        let r = response(0, &[vec!["value"]]);
+        assert!(parse_txt_response(&r, &build_query("y.test").unwrap()).is_err());
+        let answer = build_query("x.test").unwrap().len();
+        for (index, value) in [(1, 1), (5, 0), (answer - 1, 3), (answer - 3, 1),
+                               (answer + 1, 14), (answer + 5, 3), (answer + 1, answer as u8)] {
+            let mut invalid = r.clone();
+            invalid[index] = value;
+            assert!(parse(&invalid).is_err());
+        }
+    }
 
     /// Build a response with the given TXT strings (each Vec<&str> is one RR with
     /// several character strings). Uses a compression pointer for the answer name.
@@ -168,30 +204,30 @@ pub(crate) mod tests {
     fn parses_multi_string_txt_with_compression() {
         let resp = response(0, &[vec!["elastos-id1 ", "did=abc"], vec!["other"]]);
         assert_eq!(
-            parse_txt_response(&resp).unwrap(),
+            parse(&resp).unwrap(),
             vec!["elastos-id1 did=abc".to_string(), "other".to_string()]
         );
     }
 
     #[test]
     fn maps_error_codes() {
-        assert_eq!(parse_txt_response(&response(3, &[])), Err(DnsError::NxDomain));
-        assert_eq!(parse_txt_response(&response(2, &[])), Err(DnsError::Rcode(2)));
-        assert_eq!(parse_txt_response(&response(0, &[])).unwrap(), Vec::<String>::new());
+        assert_eq!(parse(&response(3, &[])), Err(DnsError::NxDomain));
+        assert_eq!(parse(&response(2, &[])), Err(DnsError::Rcode(2)));
+        assert_eq!(parse(&response(0, &[])).unwrap(), Vec::<String>::new());
     }
 
     #[test]
     fn rejects_garbage_without_panicking() {
-        assert!(parse_txt_response(&[]).is_err());
-        assert!(parse_txt_response(&[0u8; 11]).is_err());
+        assert!(parse(&[]).is_err());
+        assert!(parse(&[0u8; 11]).is_err());
         let mut resp = response(0, &[vec!["hello"]]);
         for cut in 0..resp.len() {
-            let _ = parse_txt_response(&resp[..cut]); // must not panic
+            let _ = parse(&resp[..cut]); // must not panic
         }
         resp[8] = 0xFF; // absurd counts
-        let _ = parse_txt_response(&resp);
+        let _ = parse(&resp);
         let mut query_not_response = response(0, &[]);
         query_not_response[2] = 0x01;
-        assert_eq!(parse_txt_response(&query_not_response), Err(DnsError::NotResponse));
+        assert_eq!(parse(&query_not_response), Err(DnsError::NotResponse));
     }
 }

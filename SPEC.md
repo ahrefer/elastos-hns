@@ -69,14 +69,17 @@ Each result carries explicit labels instead of a bare target:
 - `signature`: `valid` | `absent` | `unsupported-did-method` (invalid signatures are errors)
 - `pin`: `new` | `match` | `updated`
 - `assurance`: `signed-pinned` | `signed-new` | `unsigned`
-- `backend`: where the answer came from (e.g. `doh:https://...`); a DoH backend is a
-  trusted third party for availability and privacy, **not** for the binding when the
-  record is signed.
+- `backend`: where the answer came from (e.g. `doh:https://...`); a DoH backend is trusted
+  for availability, privacy and the initial name binding.
 - `handles`: suggested typed handles, `elastos://did/<did>` and `elastos://<cid>`.
 
 ## Trust-on-first-use pins
 
-The resolver keeps a local pin per name: `did`, last `seq`, last `cap`.
+The resolver keeps a local pin per name: `did`, last `seq`, last `cap` and whether the signature was verified.
+A first verified binding after an unsigned hint returns `signed-new`. An unsigned
+hint cannot set the trusted sequence. Legacy pins with a sequence number require
+a signature and retain their rollback check. Their first verified response is
+reported as `signed-new` because legacy data cannot prove a prior signature.
 
 | Situation | Outcome |
 |---|---|
@@ -104,8 +107,9 @@ If a name has more than one `elastos-id1` record the result is **ambiguous** and
 
 ## Known limitations
 
-- DoH answers are not DNSSEC-validated here; a lying gateway can only withhold or serve
-  stale (older `seq`) records, which pins catch after first use. A local SPV backend
+- DoH answers are not DNSSEC-validated here; a gateway can substitute another
+  self-signed identity on first contact, withhold records or serve stale data.
+  Verify the initial DID independently. A local SPV backend
   (hnsd) is the intended higher-trust option.
 - First use of a name is only as trustworthy as the first answer (TOFU).
 - Revocation and expiry rely on `exp` and the zone operator removing the record.

@@ -2,15 +2,17 @@
 name = "hns-resolver"
 version = "0.1.0"
 edition = "2021"
+rust-version = "1.89"
 description = "Prototype resolver: Handshake (HNS) names to DIDs with signed records and TOFU pins"
 license = "Apache-2.0"
 
 [dependencies]
 base64 = "0.22"
 bs58 = "0.5"
-ed25519-dalek = { version = "2", features = ["rand_core"] }
+ed25519-dalek = "3"
 rand_core = { version = "0.6", features = ["getrandom"] }
 serde = { version = "1", features = ["derive"] }
-serde_json = "1"
+serde_json = "1.0.157"
 thiserror = "1"
 ureq = "2"
+zeroize = "1"

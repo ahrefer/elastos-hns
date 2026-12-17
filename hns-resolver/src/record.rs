@@ -138,6 +138,21 @@ mod tests {
     }
 
     #[test]
+    fn signatures_match_dalek_v2_fixture() {
+        // Produced by the previous CLI using ed25519-dalek 2.2.0 and key().
+        let txt = concat!(
+            "elastos-id1 did=did:key:z6MkgAnvkP45uNxwCKeNdt6wrYkEjpYX4f7Nrd8MQqFL8Fbn ",
+            "seq=12 cap=exampleCID exp=2000000000 ",
+            "sig=F0GNFHgkji5SqCgbJxWWxZ266R79X4DPQWgFt9YBGvbZgCPZescDKrfe4nO_meIZqJAen-uX9KtoP7j8gH3rAg"
+        );
+        let name = "alice.elastos";
+        let rec = parse(txt).unwrap().unwrap();
+        let vk = crate::didkey::decode(&rec.did).unwrap();
+        assert!(verify(name, &rec, &vk));
+        assert_eq!(format_signed(name, &key(), 12, Some("exampleCID"), Some(2_000_000_000)), txt);
+    }
+
+    #[test]
     fn ignores_foreign_txt() {
         assert!(parse("v=spf1 -all").is_none());
         assert!(parse("").is_none());

@@ -1,4 +1,4 @@
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -58,7 +58,7 @@ struct Flags {
 }
 
 impl Flags {
-    fn parse(args: &[String], switch_names: &[&str]) -> Result<Self, (u8, String)> {
+    fn parse(args: &[String], switch_names: &[&str], allowed: &[&str], count: usize) -> Result<Self, (u8, String)> {
         let mut f = Flags { positional: vec![], values: vec![], switches: vec![] };
         let mut it = args.iter();
         while let Some(a) = it.next() {
@@ -66,12 +66,18 @@ impl Flags {
                 if switch_names.contains(&key) {
                     f.switches.push(key.to_string());
                 } else {
-                    let v = it.next().ok_or((64, format!("--{key} needs a value")))?;
+                    if !allowed.contains(&key) || (key != "require-signed" && f.one(key).is_some()) {
+                        return Err((64, format!("unknown or duplicate option --{key}")));
+                    }
+                    let v = it.next().filter(|v| !v.starts_with("--")).ok_or((64, format!("--{key} needs a value")))?;
                     f.values.push((key.to_string(), v.clone()));
                 }
             } else {
                 f.positional.push(a.clone());
             }
+        }
+        if f.positional.len() != count {
+            return Err((64, "wrong number of positional arguments".into()));
         }
         Ok(f)
     }
@@ -99,9 +105,20 @@ fn default_pins_path() -> PathBuf {
 }
 
 fn cmd_resolve(args: &[String]) -> CmdResult {
-    let f = Flags::parse(args, &["require-signed-all", "repin", "no-save"])?;
+    let f = Flags::parse(
+        args, &["require-signed-all", "repin", "no-save"],
+        &["dns", "doh", "static", "pins", "require-signed"], 1,
+    )?;
+    if ["dns", "doh", "static"].iter().filter(|k| f.one(k).is_some()).count() > 1 {
+        return Err((64, "choose only one DNS backend".into()));
+    }
     let input = f.positional.first().ok_or((64, "missing <name>".to_string()))?;
     let pins_path = f.one("pins").map(PathBuf::from).unwrap_or_else(default_pins_path);
+    let _guard = if f.has("no-save") {
+        None
+    } else {
+        Some(PinStore::lock(&pins_path).map_err(|e| (1, format!("locking pins: {e}")))?)
+    };
     let pins = PinStore::load(&pins_path).map_err(|e| (1, format!("reading pins: {e}")))?;
 
     let zones: Vec<String> = f
@@ -124,7 +141,7 @@ fn cmd_resolve(args: &[String]) -> CmdResult {
     }
 }
 
-fn run<B: Backend>(mut r: Resolver<B>, input: &str, f: &Flags, pins_path: &PathBuf) -> CmdResult {
+fn run<B: Backend>(mut r: Resolver<B>, input: &str, f: &Flags, pins_path: &Path) -> CmdResult {
     if f.has("repin") {
         r.unpin(input);
     }
@@ -158,16 +175,20 @@ fn unhex(s: &str) -> Option<[u8; 32]> {
         return None;
     }
     let mut out = [0u8; 32];
-    for i in 0..32 {
-        out[i] = u8::from_str_radix(s.get(i * 2..i * 2 + 2)?, 16).ok()?;
+    for (i, byte) in out.iter_mut().enumerate() {
+        *byte = u8::from_str_radix(s.get(i * 2..i * 2 + 2)?, 16).ok()?;
     }
     Some(out)
 }
 
 fn cmd_keygen(args: &[String]) -> CmdResult {
-    let f = Flags::parse(args, &[])?;
+    let f = Flags::parse(args, &[], &["out"], 0)?;
     let out = f.one("out").ok_or((64, "--out <file> required".to_string()))?;
-    let sk = SigningKey::generate(&mut rand_core::OsRng);
+    use rand_core::RngCore;
+    let mut seed = zeroize::Zeroizing::new([0u8; 32]);
+    rand_core::OsRng.try_fill_bytes(&mut *seed)
+        .map_err(|e| (1, format!("generating key: {e}")))?;
+    let sk = SigningKey::from_bytes(&seed);
 
     use std::io::Write;
     let mut opts = std::fs::OpenOptions::new();
@@ -185,7 +206,7 @@ fn cmd_keygen(args: &[String]) -> CmdResult {
 }
 
 fn cmd_sign(args: &[String]) -> CmdResult {
-    let f = Flags::parse(args, &[])?;
+    let f = Flags::parse(args, &[], &["key", "name", "seq", "cap", "exp"], 0)?;
     let key_path = f.one("key").ok_or((64, "--key <file> required".to_string()))?;
     let n = f.one("name").ok_or((64, "--name required".to_string()))?;
     let seq: u64 = f
@@ -208,4 +229,23 @@ fn cmd_sign(args: &[String]) -> CmdResult {
     eprintln!("publish as a TXT record at '_elastos.{name}' (or at '{name}' for an apex-only name).");
     eprintln!("if the TXT is longer than 255 bytes, split it into several quoted strings; they are concatenated.");
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn invalid_options_fail_before_io() {
+        for args in [
+            "bob --require-sign elastos",
+            "bob --dns local --static file",
+            "bob --pins --require-signed-all",
+            "bob --pins a --pins b",
+            "bob extra",
+        ] {
+            let args: Vec<_> = args.split_whitespace().map(String::from).collect();
+            assert_eq!(cmd_resolve(&args).unwrap_err().0, 64);
+        }
+    }
 }

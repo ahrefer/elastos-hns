@@ -285,8 +285,26 @@ to_rdata() {
 
 lock() { install -d "$(dirname "$LOCK_FILE")"; exec 9>"$LOCK_FILE"; flock -w 30 9 || die "another elastos-zone operation is running"; }
 
-existing_txt() { # prints the existing TXT text for a label, if any
-  knotc_ zone-read "$ZONE" "_elastos.$1.$ZONE." TXT 2>/dev/null | sed -n 's/.*TXT[[:space:]]\+//p' | tr -d '"' | grep '^elastos-id1 ' || true
+# Read the complete zone: a failed filtered read is not proof of absence.
+read_zone() {
+  local rows
+  rows="$(knotc_ zone-read "$ZONE")" || die "cannot read zone $ZONE"
+  awk -v apex="$ZONE." 'tolower($2)==apex && $4=="SOA" {found=1} END {exit !found}' <<<"$rows" ||
+    die "missing SOA in zone read for $ZONE"
+  printf '%s\n' "$rows"
+}
+
+existing_txt() {
+  local rows
+  rows="$(read_zone)" || return 1
+  awk -v owner="_elastos.$1.$ZONE." '
+    tolower($2)==owner && $4=="TXT" {
+      sub(/^[^ ]+[[:space:]]+[^ ]+[[:space:]]+[0-9]+[[:space:]]+TXT[[:space:]]+/, "")
+      gsub(/"[[:space:]]*"/, "")
+      gsub(/"/, "")
+      if (++count > 1 || $0 !~ /^elastos-id1 / || $0 !~ / did=[^ ]+/ || $0 !~ / seq=[0-9]+( |$)/) exit 1
+      print
+    }' <<<"$rows" || die "invalid or ambiguous TXT for $1.$ZONE"
 }
 
 field() { sed -n "s/.*[[:space:]]$1=\([^[:space:]]*\).*/\1/p" <<<" $2" | head -n1; }
@@ -315,7 +333,7 @@ cmd_add() {
 
   # 2) server-side ownership rules (clients enforce the same with pins)
   lock
-  old="$(existing_txt "$label")"
+  old="$(existing_txt "$label")" || die "ownership check failed"
   if [ -n "$old" ]; then
     old_did="$(field did "$old")"; old_seq="$(field seq "$old")"
     if [ "$old_did" != "$new_did" ]; then
@@ -346,7 +364,7 @@ cmd_remove() {
   local label old
   label="$(printf '%s' "$1" | tr 'A-Z' 'a-z')"; valid_label "$label" || die "invalid label"
   lock
-  old="$(existing_txt "$label")"
+  old="$(existing_txt "$label")" || die "ownership check failed"
   [ -n "$old" ] || die "no published record for '$label'"
   if ! { knotc_ zone-begin "$ZONE" >/dev/null &&
          knotc_ zone-unset "$ZONE" "_elastos.$label.$ZONE." TXT >/dev/null &&
@@ -361,7 +379,9 @@ cmd_remove() {
 cmd_list() {
   need_root; validate_zone; load_listen_from_conf
   printf '%-24s %-58s %s\n' LABEL DID SEQ
-  { knotc_ zone-read "$ZONE" 2>/dev/null | grep 'TXT' | grep 'elastos-id1' || true; } | while read -r line; do
+  local rows
+  rows="$(read_zone)" || die "zone listing failed"
+  awk '$4=="TXT" && /elastos-id1/' <<<"$rows" | while read -r line; do
     local owner txt
     owner="$(awk '{print $2}' <<<"$line")"; owner="${owner#_elastos.}"; owner="${owner%.$ZONE.}"
     txt="$(sed -n 's/.*TXT[[:space:]]\+//p' <<<"$line" | tr -d '"')"
@@ -503,10 +523,11 @@ cmd_backup() {
   need_root; validate_zone
   local out="${1:-/root/elastos-zone-backup-$(date +%Y%m%d-%H%M%S).tar.gz}"
   [ -d "$KNOT_STORAGE" ] || die "$KNOT_STORAGE not found; nothing to back up"
+  lock
   local paths=("$KNOT_STORAGE" "$STATE_DIR")
   [ ! -r "$KNOT_CONF" ] || paths+=("$KNOT_CONF")
-  [ ! -d "$(dirname "$RESERVED_FILE")" ] || paths+=("$(dirname "$RESERVED_FILE")")
-  ( umask 077; tar -czf "$out" --absolute-names "${paths[@]}" 2>/dev/null )
+  [ ! -f "$RESERVED_FILE" ] || paths+=("$RESERVED_FILE")
+  ( umask 077; tar -czf "$out" --hard-dereference -C / "${paths[@]#/}" )
   chmod 600 "$out"
   info "backup written: $out"
   cat <<EOF
@@ -515,15 +536,68 @@ This archive contains the zone's PRIVATE DNSSEC keys. Anyone holding it can forg
 EOF
 }
 
+# Extract only regular files into a private directory. Never trust archived
+# ownership, permissions, links or absolute paths, including in legacy backups.
+stage_backup() {
+  python3 -I - "$1" "$2" "$KNOT_STORAGE" "$STATE_DIR" "$KNOT_CONF" "$RESERVED_FILE" "$ZONE" <<'PYTHON'
+import os
+import shutil
+import sys
+import tarfile
+from pathlib import Path
+
+archive, dest, storage, state, conf, reserved, zone = sys.argv[1:]
+os.umask(0o077)
+roots = (storage, state)
+seen = set()
+with tarfile.open(archive, "r:gz") as tar:
+    for entry in tar:
+        name = entry.name.removeprefix("/")
+        if any(part in ("", ".", "..") for part in name.split("/")) or name in seen:
+            sys.exit("invalid or duplicate backup path")
+        seen.add(name)
+        path = "/" + name
+        if entry.isdir() and path == str(Path(reserved).parent):
+            continue
+        if not (path in (conf, reserved) or any(path == r or path.startswith(r + "/") for r in roots)):
+            sys.exit("unexpected backup path")
+        target = Path(dest) / name
+        if entry.isdir() and path not in (conf, reserved):
+            target.mkdir(parents=True, exist_ok=True)
+        elif entry.isfile() and path not in roots:
+            target.parent.mkdir(parents=True, exist_ok=True)
+            with tar.extractfile(entry) as src, target.open("xb") as output:
+                shutil.copyfileobj(src, output)
+        else:
+            sys.exit("unsupported backup member")
+if not (Path(dest) / storage.lstrip("/") / (zone + ".zone")).is_file():
+    sys.exit("backup is missing the requested zone")
+PYTHON
+}
+
 cmd_restore() {
   need_root
   local f="${1:-}"
   [ -n "$f" ] && [ -r "$f" ] || die "usage: restore <backup.tar.gz>"
-  tar -tzf "$f" | grep -q 'var/lib/knot' || die "$f does not look like an elastos-zone backup"
+  lock
+  new_tmp
+  stage_backup "$f" "$TMP" || die "backup validation failed"
   info "stopping knot"
-  systemctl stop knot 2>/dev/null || true
-  tar -xzf "$f" -C / --absolute-names
-  chown -R knot:knot "$KNOT_STORAGE" 2>/dev/null || true
+  systemctl stop knot || die "could not stop knot"
+  # Replace whole trees instead of traversing any existing symlinks inside.
+  local path previous
+  for path in "$KNOT_STORAGE" "$STATE_DIR" "$KNOT_CONF" "$RESERVED_FILE"; do
+    [ -e "$TMP$path" ] || continue
+    mkdir -p "$(dirname "$path")"
+    if [ -e "$path" ] || [ -L "$path" ]; then
+      previous="$(mktemp -d "${path}.previous.XXXXXXXX")"
+      mv -T "$path" "$previous/original"
+      info "previous $path saved in $previous"
+    fi
+    mv -T "$TMP$path" "$path"
+  done
+  chown -R knot:knot "$KNOT_STORAGE"
+  if [ -f "$KNOT_CONF" ]; then chown root:knot "$KNOT_CONF"; chmod 640 "$KNOT_CONF"; fi
   systemctl enable --now knot >/dev/null 2>&1 || systemctl start knot
   info "restored. If this server's IP changed, update GLUE4 on-chain (see: glue); the DS stays the same."
 }
@@ -548,4 +622,4 @@ main() {
   esac
 }
 
-main "$@"
+if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then main "$@"; fi

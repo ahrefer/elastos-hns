@@ -65,7 +65,7 @@ impl Backend for Doh {
     fn txt(&self, name: &str) -> Result<Vec<String>, BackendError> {
         let query = build_query(name).map_err(|e| BackendError::Protocol(e.to_string()))?;
         let sep = if self.url.contains('?') { '&' } else { '?' };
-        let url = format!("{}{}dns={}", self.url, sep, URL_SAFE_NO_PAD.encode(query));
+        let url = format!("{}{}dns={}", self.url, sep, URL_SAFE_NO_PAD.encode(&query));
         let resp = self
             .agent
             .get(&url)
@@ -77,7 +77,7 @@ impl Backend for Doh {
             .take(65_536)
             .read_to_end(&mut body)
             .map_err(|e| BackendError::Network(e.to_string()))?;
-        map_parse(parse_txt_response(&body))
+        map_parse(parse_txt_response(&body, &query))
     }
 }
 
@@ -154,8 +154,8 @@ impl Backend for PlainDns {
     fn txt(&self, name: &str) -> Result<Vec<String>, BackendError> {
         let id = (OsRng.next_u32() & 0xFFFF) as u16;
         let query = build_query_id(name, id).map_err(|e| BackendError::Protocol(e.to_string()))?;
-        match parse_txt_response(&self.udp(&query, id)?) {
-            Err(DnsError::TcBitSet) => map_parse(parse_txt_response(&self.tcp(&query, id)?)),
+        match parse_txt_response(&self.udp(&query, id)?, &query) {
+            Err(DnsError::TcBitSet) => map_parse(parse_txt_response(&self.tcp(&query, id)?, &query)),
             other => map_parse(other),
         }
     }
@@ -215,7 +215,7 @@ mod tests {
     fn udp_roundtrip() {
         let (port, h) = udp_server(|q| vec![with_id(response(0, &[vec!["elastos-id1 did=x"]]), q)]);
         let b = PlainDns::new(&format!("127.0.0.1:{port}")).unwrap();
-        assert_eq!(b.txt("_elastos.a").unwrap(), vec!["elastos-id1 did=x".to_string()]);
+        assert_eq!(b.txt("x.test").unwrap(), vec!["elastos-id1 did=x".to_string()]);
         assert_eq!(b.label(), format!("dns:127.0.0.1:{port}"));
         h.join().unwrap();
     }

@@ -11,7 +11,7 @@ hns-resolver/          Rust crate: resolver, keygen/sign tools, tests
 SPEC.md                record format v1
 ```
 
-Build the tool (needs Rust): `cd hns-resolver && cargo build --release && cargo test`.
+Build the tool (needs Rust 1.89+): `cd hns-resolver && cargo build --release && cargo test`.
 The script builds it automatically if `cargo` is present, or use `HNS_RESOLVER_BIN=/path/to/hns-resolver`.
 
 Status: prototype, no ElastOS runtime changes. Tested end to end on the real Handshake chain.
@@ -71,3 +71,20 @@ The buyer signs a new record with a higher `--seq`; the operator runs `add` agai
   `NS ns2.<zone>.` + `GLUE4 ns2.<zone>. <B's IP>` to the on-chain records (the update replaces everything, so
   resend ns1 and the DS too).
 - Delete any `*.key` you generated for tests on the server; buyers keep their own keys.
+
+## Operational checks
+
+- Run `bash tests/zone.sh` as a regular user to test zone reads and backup validation.
+- Verify a first-contact DID independently even with `--require-signed-all`.
+  The DNS backend accepts direct IN/TXT answers only. CNAME aliases are unsupported.
+- The CLI serializes updates with a lock next to the pins file. Keep its directory
+  private and writable. Library users sharing a store should hold `PinStore::lock`
+  across the entire load, resolve and save operation.
+- Ownership checks read the entire zone and require an SOA before treating a label
+  as absent. This favors correctness over performance on large zones.
+- Restore requires Python 3.9+ and a trusted, authenticated backup. Keep the archive
+  outside the backed-up paths. Use the original zone and paths. Restore stages
+  regular files before stopping Knot and replaces whole directories. Previous
+  trees are kept in private sibling directories named `*.previous.*`. Protect
+  these copies like the backup. Replacement across paths is not transactional.
+  Check the service and DNSSEC keys before retiring previous copies.
