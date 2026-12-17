@@ -1,0 +1,58 @@
+name: CI
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  resolver:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    defaults:
+      run:
+        working-directory: hns-resolver
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install stable --profile minimal --component clippy
+      - run: cargo +stable clippy --locked --all-targets
+      - run: cargo +stable test --locked
+      - run: cargo +stable build --release --locked
+      - run: cargo +stable test --release --locked
+      - name: Install Knot and DNS tools
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends knot bind9-dnsutils jq
+      - name: Verify signed records with local Knot
+        working-directory: .
+        run: bash tests/knot.sh
+
+  scripts:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+        with:
+          persist-credentials: false
+      - run: shellcheck --severity=warning elastos-zone.sh tests/*.sh
+      - run: bash tests/zone.sh
+
+  audit:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install stable --profile minimal
+      - run: cargo +stable install cargo-audit --locked
+      - run: cargo +stable audit
+        working-directory: hns-resolver
