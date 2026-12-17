@@ -1,0 +1,54 @@
+name: Handshake mainnet smoke test
+on:
+  workflow_dispatch:
+  push:
+    branches: [release/v0.2.0]
+permissions:
+  contents: read
+jobs:
+  verify:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 18
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+        with:
+          repository: handshake-org/hnsd
+          ref: 0cb70e565b1b659bf85484e1a445825be306fda1
+          path: spv
+          persist-credentials: false
+      - name: Start a temporary mainnet resolver
+        working-directory: spv
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y libunbound-dev libtool autoconf automake bind9-dnsutils jq
+          ./autogen.sh
+          ./configure
+          make -j2
+          mkdir "$RUNNER_TEMP/node"
+          ./hnsd -t -x "$RUNNER_TEMP/node" -r 127.0.0.1:5350 -n 127.0.0.1:5349 >"$RUNNER_TEMP/hnsd.log" 2>&1 &
+          echo "$!" >"$RUNNER_TEMP/pid"
+      - name: Build the release resolver
+        working-directory: hns-resolver
+        run: cargo +stable build --release --locked
+      - name: Check delegation and verify the fixture from issue 1
+        working-directory: hns-resolver
+        shell: bash
+        run: |
+          trap 'tail -30 "$RUNNER_TEMP/hnsd.log"' EXIT
+          for i in {1..100}; do
+            kill -0 "$(cat "$RUNNER_TEMP/pid")"
+            if dig +time=2 +tries=1 +short @127.0.0.1 -p 5349 elastos. DS | grep -Eq '^[0-9]+ '; then
+              dig @127.0.0.1 -p 5349 elastos. DS +short
+              dig @127.0.0.1 -p 5349 elastos. NS +noall +authority +answer
+              if target/release/hns-resolver resolve test.elastos --dns 127.0.0.1:5350 --require-signed-all --no-save > result.json; then
+                cat result.json
+                jq -e '.signature == "valid" and .did == "did:key:z6Mko8wbfe65AaT7kpkHg9X17WDXdkBHB7sPkyQ18P63W2t9"' result.json
+                exit 0
+              fi
+            fi
+            sleep 5
+          done
+          exit 1
