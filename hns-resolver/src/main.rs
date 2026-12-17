@@ -1,4 +1,4 @@
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -141,7 +141,7 @@ fn cmd_resolve(args: &[String]) -> CmdResult {
     }
 }
 
-fn run<B: Backend>(mut r: Resolver<B>, input: &str, f: &Flags, pins_path: &PathBuf) -> CmdResult {
+fn run<B: Backend>(mut r: Resolver<B>, input: &str, f: &Flags, pins_path: &Path) -> CmdResult {
     if f.has("repin") {
         r.unpin(input);
     }
@@ -175,8 +175,8 @@ fn unhex(s: &str) -> Option<[u8; 32]> {
         return None;
     }
     let mut out = [0u8; 32];
-    for i in 0..32 {
-        out[i] = u8::from_str_radix(s.get(i * 2..i * 2 + 2)?, 16).ok()?;
+    for (i, byte) in out.iter_mut().enumerate() {
+        *byte = u8::from_str_radix(s.get(i * 2..i * 2 + 2)?, 16).ok()?;
     }
     Some(out)
 }
@@ -184,7 +184,11 @@ fn unhex(s: &str) -> Option<[u8; 32]> {
 fn cmd_keygen(args: &[String]) -> CmdResult {
     let f = Flags::parse(args, &[], &["out"], 0)?;
     let out = f.one("out").ok_or((64, "--out <file> required".to_string()))?;
-    let sk = SigningKey::generate(&mut rand_core::OsRng);
+    use rand_core::RngCore;
+    let mut seed = zeroize::Zeroizing::new([0u8; 32]);
+    rand_core::OsRng.try_fill_bytes(&mut *seed)
+        .map_err(|e| (1, format!("generating key: {e}")))?;
+    let sk = SigningKey::from_bytes(&seed);
 
     use std::io::Write;
     let mut opts = std::fs::OpenOptions::new();
