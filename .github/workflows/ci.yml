@@ -56,3 +56,28 @@ jobs:
       - run: cargo +stable install cargo-audit --locked
       - run: cargo +stable audit
         working-directory: hns-resolver
+
+  release-v020:
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main' && startsWith(github.event.head_commit.message, 'Release v0.2.0')
+    needs: [resolver, scripts, audit]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: write
+    steps:
+      - name: Publish the tested source revision
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create v0.2.0 --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" \
+            --title "elastos-hns v0.2.0" --notes-file - <<'NOTES'
+          This prototype resolves Handshake names to signed identity records. Verify the initial DID independently.
+
+          - Preserve signature status across updates and serialize local pin writes.
+          - Check DNS replies against the original question and reject ambiguous CLI options.
+          - Validate Knot zone reads and stage backups before restoring.
+          - Update Ed25519 and JSON dependencies while retaining v1 record compatibility.
+          - Add CI with live Knot integration and a separate read-only Handshake smoke test.
+
+          Building requires Rust 1.89 or newer. Restore requires Python 3.9 or newer. Review the operational notes in README.md before upgrading.
+          NOTES
