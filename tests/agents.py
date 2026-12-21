@@ -34,13 +34,16 @@ class Delegation(unittest.TestCase):
         self.app = gateway(BIN, ["--static", self.zone], self.zone.with_suffix(".pins"),
                            {"demo.elastos": self.owner})
 
-    def request(self, seq, key="agent.key"):
+    def request(self, seq, key="agent.key", exp=None):
         return self.cli("agent-request", "--key", key, "--name", NAME, "--seq", seq,
-                        "--owner", self.owner, "--exp", self.expiry)
+                        "--owner", self.owner, "--exp", exp or self.expiry)
 
-    def grant(self, seq, key="agent.key"):
+    def grant(self, seq, key="agent.key", exp=None):
         return self.cli("delegate", "--key", "owner.key", "--name", NAME,
-                        "--request", self.request(seq, key))
+                        "--request", self.request(seq, key, exp))
+
+    def sign_parent(self, seq, key="owner.key"):
+        return self.cli("sign", "--name", "demo.elastos", "--seq", seq, "--key", key)
 
     def publish(self, *records):
         self.zone.write_text(json.dumps({"_elastos.demo.elastos": [self.parent],
@@ -93,6 +96,44 @@ class Delegation(unittest.TestCase):
         self.publish(record)
         self.get(409)
         self.get(409, "demo.elastos")
+
+    def test_expired_grant_still_blocks_older_sequence(self):
+        old = self.grant("1")
+        expiry = int(time.time()) + 2
+        self.publish(self.grant("2", exp=str(expiry)))
+        while time.time() <= expiry + 0.1:
+            time.sleep(0.1)
+        self.get(409)
+        self.publish(old)
+        self.get(409)
+        self.publish(self.grant("3"))
+        self.assertEqual(self.get(200)["seq"], 3)
+
+    def test_parent_sequence_survives_agent_failure(self):
+        old, new = self.parent, self.sign_parent("2")
+        grant = self.grant("1")
+        for records, status in [((), 404), ((grant, grant), 409), (("elastos-agent1 bad",), 409)]:
+            with self.subTest(records=records):
+                self.zone.with_suffix(".pins").unlink(missing_ok=True)
+                self.parent = new
+                self.publish(*records)
+                self.get(status)
+                self.parent = old
+                self.publish(grant)
+                self.get(409)
+                self.parent = new
+                self.publish(grant)
+                self.get(200)
+
+    def test_rejected_parent_is_never_pinned(self):
+        owner_parent, grant = self.parent, self.grant("1")
+        self.parent = self.sign_parent("9", "agent.key")
+        self.publish(grant)
+        self.get(409)
+        self.assertFalse(self.zone.with_suffix(".pins").exists())
+        self.parent = owner_parent
+        self.publish(grant)
+        self.get(200)
 
 
 if __name__ == "__main__":

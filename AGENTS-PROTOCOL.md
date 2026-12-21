@@ -83,6 +83,9 @@ Keep the signed revocation published. A verified revocation is saved before
 CLI exit 2 and has a null DID. Reassign using fresh signatures at a higher
 sequence. An observed sequence cannot be reused with different content.
 The owner pin and the reserved _agent.NAME pin share one locked store.
+A verified parent is pinned even when the agent lookup or check then fails.
+A correctly signed but expired grant is rejected, yet its sequence is pinned,
+so an older unexpired grant cannot return. Renew with a higher sequence.
 A fresh client or one that missed a revocation can still accept an older
 unexpired grant from stale DNS. Use short lifetimes and a validating resolver.
 The CLI does not itself validate DNSSEC. SLD transfers require explicit

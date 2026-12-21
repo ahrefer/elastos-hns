@@ -196,20 +196,27 @@ fn run<B: Backend>(mut r: Resolver<B>, input: &str, f: &Flags, pins_path: &Path)
     if f.has("repin") {
         r.unpin(input);
     }
+    let save = |pins: &PinStore| {
+        pins.save(pins_path)
+            .map_err(|e| (1, format!("writing pins: {e}")))
+    };
     let result = if let Some(owner) = f.one("owner") {
-        agent::resolve(&mut r, input, owner, now())?
+        let mut verified = false;
+        let result = agent::resolve(&mut r, input, owner, now(), &mut verified);
+        if verified {
+            save(&r.pins)?;
+        }
+        result?
     } else {
         let resolution = r.resolve(input, now()).map_err(resolve_error)?;
         if f.one("expected-did").is_some_and(|did| did != resolution.did) {
             return Err((2, "unexpected DID".into()));
         }
+        if !f.has("no-save") {
+            save(&r.pins)?;
+        }
         serde_json::to_value(resolution).map_err(|e| (1, e.to_string()))?
     };
-    if !f.has("no-save") {
-        r.pins
-            .save(pins_path)
-            .map_err(|e| (1, format!("writing pins: {e}")))?;
-    }
     println!("{result:#}");
     if result["status"] == "revoked" {
         return Err((2, "agent revoked".into()));

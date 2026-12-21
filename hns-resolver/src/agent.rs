@@ -52,12 +52,16 @@ fn number(s: &str) -> Result<u64, Error> {
         .filter(|n| *n > 0 && n.to_string() == s)
         .ok_or_else(|| reject("expected canonical positive integer"))
 }
-fn grant(name: &str, owner: &str, request: &str, time: u64) -> Result<(u64, String, u64), Error> {
-    let [seq, did, exp, proof] = fields(request)?;
-    let expiry = number(exp)?;
+fn current(expiry: u64, time: u64) -> Result<(), Error> {
     if expiry <= time || time == 0 {
         return Err(reject("expired grant or invalid clock"));
     }
+    Ok(())
+}
+/// Verify everything except expiry, so an expired grant can still be pinned.
+fn grant(name: &str, owner: &str, request: &str) -> Result<(u64, String, u64), Error> {
+    let [seq, did, exp, proof] = fields(request)?;
+    let expiry = number(exp)?;
     if did == owner {
         return Err(reject("agent and owner must be distinct"));
     }
@@ -95,13 +99,13 @@ pub(super) fn issue(command: &str, args: &[String]) -> CmdResult {
             );
             let proof = sign(&key, &consent(&name, owner, &body));
             let request = format!("{body} {proof}");
-            grant(&name, owner, &request, now())?;
+            current(grant(&name, owner, &request)?.2, now())?;
             println!("{request}");
             return Ok(());
         }
         "delegate" => {
             let request = need("request")?;
-            grant(&name, &signer, request, now())?;
+            current(grant(&name, &signer, request)?.2, now())?;
             request.to_owned()
         }
         _ => format!("{} revoked", number(need("seq")?)?),
@@ -111,11 +115,15 @@ pub(super) fn issue(command: &str, args: &[String]) -> CmdResult {
     Ok(())
 }
 
+/// Sets `verified` once the parent matches the expected owner. From then on the
+/// in-memory pins hold only owner-signed state, so the caller must save them
+/// even when this returns an error. Before that they must be discarded.
 pub(super) fn resolve<B: Backend>(
     r: &mut Resolver<B>,
     input: &str,
     expected: &str,
     time: u64,
+    verified: &mut bool,
 ) -> Result<Value, Error> {
     let name = name::normalize(input).map_err(|e| (64, e.to_string()))?;
     let p = parent(&name)?;
@@ -124,6 +132,7 @@ pub(super) fn resolve<B: Backend>(
     if owner.signature != SigStatus::Valid || owner.did != expected {
         return Err(reject("unexpected owner DID"));
     }
+    *verified = true;
     let at = format!("_agent.{name}");
     let txt = r.backend.txt(&at).map_err(|e| match e {
         BackendError::NotFound => (3, "agent not found".into()),
@@ -146,7 +155,7 @@ pub(super) fn resolve<B: Backend>(
     let (seq, did, exp) = if let Some(n) = body.strip_suffix(" revoked") {
         (number(n)?, None, None)
     } else {
-        let (n, d, e) = grant(&name, expected, body, time)?;
+        let (n, d, e) = grant(&name, expected, body)?;
         (n, Some(d), Some(e))
     };
     // This reserved key cannot collide with a normalized v1 name. Persist
@@ -172,6 +181,10 @@ pub(super) fn resolve<B: Backend>(
             last_seen: time,
         },
     );
+    // Checked after pinning: an expired grant must still block older ones.
+    if let Some(expiry) = exp {
+        current(expiry, time)?;
+    }
     Ok(
         json!({"name":name,"owner":expected,"seq":seq,"did":did,"exp":exp,"owner_exp":owner.exp,
  "status":if did.is_some(){"active"}else{"revoked"},"record":record}),
