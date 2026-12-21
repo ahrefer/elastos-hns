@@ -25,6 +25,8 @@ jobs:
       - run: rustup toolchain install stable --profile minimal --component clippy
       - run: cargo +stable clippy --locked --all-targets
       - run: cargo +stable test --locked
+      - run: cargo +stable build --locked
+      - run: python3 -B ../tests/agents.py
       - run: cargo +stable build --release --locked
       - run: cargo +stable test --release --locked
       - name: Install Knot and DNS tools

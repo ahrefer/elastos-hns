@@ -88,3 +88,7 @@ The buyer signs a new record with a higher `--seq`; the operator runs `add` agai
   trees are kept in private sibling directories named `*.previous.*`. Protect
   these copies like the backup. Replacement across paths is not transactional.
   Check the service and DNSSEC keys before retiring previous copies.
+
+## Experimental agent names
+
+See the [dual-signature delegation protocol and local gateway demo](AGENTS-PROTOCOL.md).
