@@ -104,7 +104,9 @@ impl<B: Backend> Resolver<B> {
     }
 
     /// Resolve a name. On success the in-memory pin store is updated; the caller decides
-    /// whether to persist it. On any error the pin store is left unchanged.
+    /// whether to persist it. On error the pin store is left unchanged, except that
+    /// `Expired` may advance an existing signed pin. Persist that too, otherwise an
+    /// older unexpired record can come back.
     pub fn resolve(&mut self, input: &str, now: u64) -> Result<Resolution, ResolveError> {
         let name = name::normalize(input)?;
 
@@ -112,6 +114,7 @@ impl<B: Backend> Resolver<B> {
 
         if let Some(exp) = rec.exp {
             if exp <= now {
+                self.note_expired(&name, &rec, now);
                 return Err(ResolveError::Expired);
             }
         }
@@ -190,6 +193,22 @@ impl<B: Backend> Resolver<B> {
             pin: pin_status,
             assurance,
         })
+    }
+
+    /// A signed record that is newer than the pin supersedes it even after expiring.
+    /// It never creates a pin: an expired record must not establish trust.
+    fn note_expired(&mut self, name: &str, rec: &Record, now: u64) {
+        let verified = rec.sig.is_some()
+            && didkey::decode(&rec.did).is_ok_and(|vk| record::verify(name, rec, &vk));
+        if !verified || self.check_pin(name, rec, true).is_err() {
+            return;
+        }
+        if let Some(pin) = self.pins.pins.get_mut(name).filter(|p| p.was_signed()) {
+            pin.signed = Some(true);
+            pin.seq = rec.seq;
+            pin.cap = rec.cap.clone();
+            pin.last_seen = now;
+        }
     }
 
     /// Try `_elastos.<name>` first, then the apex. The first DNS name that has at least one
@@ -429,6 +448,39 @@ mod tests {
         let b = record::format_signed(name, &sk(2), 1, None, None);
         set(&mut r, "_elastos.bob", vec![a, b]);
         assert!(matches!(r.resolve(name, NOW), Err(ResolveError::Ambiguous(2))));
+    }
+
+    #[test]
+    fn expired_newer_record_blocks_older_sequence() {
+        let signed = |k, seq, exp| record::format_signed("bob", &sk(k), seq, None, exp);
+        let old = signed(1, 1, None);
+        let mut r = resolver(&[], Policy::default());
+        set(&mut r, "_elastos.bob", vec![old.clone()]);
+        r.resolve("bob", NOW).unwrap();
+
+        // A wrong key or a broken signature must not advance the pin.
+        let forged = signed(1, 9, Some(NOW - 1)).replace("seq=9", "seq=8");
+        let hint = format!("elastos-id1 did={} seq=9 exp=1", didkey::encode(&sk(1).verifying_key()));
+        for bad in [signed(2, 9, Some(NOW - 1)), forged, hint] {
+            set(&mut r, "_elastos.bob", vec![bad]);
+            assert!(matches!(r.resolve("bob", NOW), Err(ResolveError::Expired)));
+            assert_eq!(r.pins.pins["bob"].seq, Some(1));
+        }
+
+        set(&mut r, "_elastos.bob", vec![signed(1, 2, Some(NOW - 1))]);
+        assert!(matches!(r.resolve("bob", NOW), Err(ResolveError::Expired)));
+        set(&mut r, "_elastos.bob", vec![old]);
+        assert!(matches!(r.resolve("bob", NOW), Err(ResolveError::Rollback { pinned: 2, found: 1 })));
+        set(&mut r, "_elastos.bob", vec![signed(1, 3, None)]);
+        assert_eq!(r.resolve("bob", NOW).unwrap().seq, Some(3));
+    }
+
+    #[test]
+    fn expired_record_never_creates_a_pin() {
+        let txt = record::format_signed("bob", &sk(1), 1, None, Some(NOW - 1));
+        let mut r = resolver(&[("_elastos.bob", vec![txt])], Policy::default());
+        assert!(matches!(r.resolve("bob", NOW), Err(ResolveError::Expired)));
+        assert!(r.pins.pins.is_empty());
     }
 
     #[test]

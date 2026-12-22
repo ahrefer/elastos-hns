@@ -90,6 +90,12 @@ reported as `signed-new` because legacy data cannot prove a prior signature.
 | same DID, lower `seq` | **reject** (rollback) |
 | different DID | **reject** (pin changed); needs explicit user `--repin` |
 | pinned signed, now unsigned | **reject** (downgrade) |
+| expired, validly signed, same DID, newer than a signed pin | **reject**, but advance the pin |
+| any other expired record | **reject**, pin unchanged |
+
+Because an expired record can advance the pin, renew it with a higher `seq`. An expired
+record never creates a pin, so a client seeing a name for the first time can still
+accept an older record that has not expired.
 
 A DID change is rejected even if the new record is validly signed: a signature by a new
 key proves only that the new key agrees, not that the previous owner does. Key rotation
