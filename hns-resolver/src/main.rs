@@ -155,6 +155,11 @@ fn run<B: Backend>(mut r: Resolver<B>, input: &str, f: &Flags, pins_path: &Path)
         }
         // 2 = rejected by a trust rule; 3 = not found; 1 = everything else
         Err(e) => {
+            // An expired record may have advanced its pin. After --repin the old pin is
+            // gone from memory, so saving here would drop it without a replacement.
+            if matches!(e, ResolveError::Expired) && !f.has("no-save") && !f.has("repin") {
+                r.pins.save(pins_path).map_err(|e| (1, format!("writing pins: {e}")))?;
+            }
             let code = match e {
                 ResolveError::NotFound(_) => 3,
                 ResolveError::Backend(_) | ResolveError::InvalidName(_) => 1,
@@ -247,5 +252,34 @@ mod tests {
             let args: Vec<_> = args.split_whitespace().map(String::from).collect();
             assert_eq!(cmd_resolve(&args).unwrap_err().0, 64);
         }
+    }
+
+    #[test]
+    fn expired_record_updates_the_saved_pin() {
+        let dir = std::env::temp_dir().join(format!("hns-expired-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (zone, pins) = (dir.join("zone.json"), dir.join("pins.json"));
+        let key = ed25519_dalek::SigningKey::from_bytes(&[7; 32]);
+        let resolve = |seq, exp, extra: &[&str]| {
+            let txt = record::format_signed("bob", &key, seq, None, exp);
+            std::fs::write(&zone, serde_json::json!({"_elastos.bob": [txt]}).to_string()).unwrap();
+            let mut args = vec!["bob".into(), "--static".into(), zone.display().to_string()];
+            args.extend(["--pins".into(), pins.display().to_string()]);
+            args.extend(extra.iter().map(|s| s.to_string()));
+            cmd_resolve(&args).map_err(|e| e.0)
+        };
+        let seq = || PinStore::load(&pins).unwrap().pins["bob"].seq;
+
+        assert_eq!(resolve(1, None, &[]), Ok(()));
+        assert_eq!(resolve(2, Some(1), &["--no-save"]), Err(2));
+        assert_eq!(seq(), Some(1));
+        // A failed --repin must keep the old pin on disk.
+        assert_eq!(resolve(2, Some(1), &["--repin"]), Err(2));
+        assert_eq!(seq(), Some(1));
+        assert_eq!(resolve(2, Some(1), &[]), Err(2));
+        assert_eq!(seq(), Some(2));
+        assert_eq!(resolve(1, None, &[]), Err(2));
+        assert_eq!(resolve(3, None, &[]), Ok(()));
+        std::fs::remove_dir_all(dir).unwrap();
     }
 }
