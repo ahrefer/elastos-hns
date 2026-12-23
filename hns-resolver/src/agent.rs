@@ -115,9 +115,10 @@ pub(super) fn issue(command: &str, args: &[String]) -> CmdResult {
     Ok(())
 }
 
-/// Sets `verified` once the parent matches the expected owner. From then on the
-/// in-memory pins hold only owner-signed state, so the caller must save them
-/// even when this returns an error. Before that they must be discarded.
+/// Sets `verified` once the parent matches the expected owner, or when it has
+/// expired and may have advanced its existing pin. The in-memory pins then hold
+/// only signed state, so the caller must save them even when this returns an
+/// error. Otherwise they must be discarded.
 pub(super) fn resolve<B: Backend>(
     r: &mut Resolver<B>,
     input: &str,
@@ -128,7 +129,11 @@ pub(super) fn resolve<B: Backend>(
     let name = name::normalize(input).map_err(|e| (64, e.to_string()))?;
     let p = parent(&name)?;
     r.policy.require_signed_all = true;
-    let owner = r.resolve(p, time).map_err(super::resolve_error)?;
+    let owner = r.resolve(p, time).map_err(|e| {
+        // An expired parent can only advance an existing pin of the same DID.
+        *verified = matches!(e, super::ResolveError::Expired);
+        super::resolve_error(e)
+    })?;
     if owner.signature != SigStatus::Valid || owner.did != expected {
         return Err(reject("unexpected owner DID"));
     }

@@ -42,8 +42,8 @@ class Delegation(unittest.TestCase):
         return self.cli("delegate", "--key", "owner.key", "--name", NAME,
                         "--request", self.request(seq, key, exp))
 
-    def sign_parent(self, seq, key="owner.key"):
-        return self.cli("sign", "--name", "demo.elastos", "--seq", seq, "--key", key)
+    def sign_parent(self, seq, key="owner.key", *extra):
+        return self.cli("sign", "--name", "demo.elastos", "--seq", seq, "--key", key, *extra)
 
     def publish(self, *records):
         self.zone.write_text(json.dumps({"_elastos.demo.elastos": [self.parent],
@@ -124,6 +124,23 @@ class Delegation(unittest.TestCase):
                 self.parent = new
                 self.publish(grant)
                 self.get(200)
+
+    def test_expired_parent_still_blocks_older_sequence(self):
+        old, grant = self.parent, self.grant("1")
+        self.publish(grant)
+        self.get(200)
+        expiry = int(time.time()) + 2
+        self.parent = self.sign_parent("2", "owner.key", "--exp", str(expiry))
+        while time.time() <= expiry + 0.1:
+            time.sleep(0.1)
+        self.publish(grant)
+        self.get(409)
+        self.parent = old
+        self.publish(grant)
+        self.get(409)
+        self.parent = self.sign_parent("3")
+        self.publish(grant)
+        self.get(200)
 
     def test_rejected_parent_is_never_pinned(self):
         owner_parent, grant = self.parent, self.grant("1")
