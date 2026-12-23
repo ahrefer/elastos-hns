@@ -71,6 +71,19 @@ if zone add alice "$record"; then
   echo "Replay was accepted" >&2
   exit 1
 fi
+# Verify a multi-string agent TXT against the already published signed parent.
+agent=$("$r" keygen --out "$work/agent.key")
+name=bot.alice.elastos
+request=$("$r" agent-request --name "$name" --key "$work/agent.key" --owner "$did" \
+  --seq 1 --exp "$(( $(date +%s) + 600 ))")
+grant=$("$r" delegate --name "$name" --key "$work/test.key" --request "$request")
+rdata=$(source ./elastos-zone.sh; to_rdata "$grant")
+knotc -c "$KNOT_CONF" zone-begin elastos
+knotc -c "$KNOT_CONF" zone-set elastos "_agent.$name." 300 TXT "$rdata"
+knotc -c "$KNOT_CONF" zone-commit elastos
+"$r" resolve-agent "$name" --owner "$did" --dns 127.0.0.1:15354 --pins "$work/pins.json" |
+  jq -e --arg agent "$agent" '.status == "active" and .did == $agent'
+
 zone remove alice
 status=0
 resolve || status=$?
